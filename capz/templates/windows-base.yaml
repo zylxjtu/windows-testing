@@ -46,6 +46,38 @@ spec:
           }
 
           $$CONTAINERD_URL="${WINDOWS_CONTAINERD_URL}"
+
+          function Download-ContainerdArchive($$uri, $$destination) {
+            $$downloadUri = [uri]$$uri
+            $$storageHost = '${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net'
+            $$curlHeaders = @()
+
+            if ($$downloadUri.Host -eq $$storageHost) {
+              $$identityResourceId='${USER_IDENTITY}'
+              if ($$identityResourceId -eq '') {
+                throw 'USER_IDENTITY must identify the worker managed identity.'
+              }
+
+              $$tokenUri='http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F&mi_res_id=' + [uri]::EscapeDataString($$identityResourceId)
+              $$accessToken=(Invoke-RestMethod -Headers @{Metadata='true'} -Uri $$tokenUri).access_token
+              if ($$accessToken -eq '') {
+                throw 'Unable to acquire a Storage access token from IMDS.'
+              }
+
+              $$curlHeaders = @('-H', "Authorization: Bearer $$accessToken", '-H', 'x-ms-version: 2023-11-03')
+            }
+
+            curl.exe --fail --retry 10 --retry-delay 5 -L $$uri @curlHeaders --output $$destination
+            if ($$LASTEXITCODE -ne 0) {
+              throw "Failed to download $$uri."
+            }
+
+            $$signature=[System.IO.File]::ReadAllBytes($$destination)[0..1]
+            if ($$signature[0] -ne 0x1F -or $$signature[1] -ne 0x8B) {
+              throw 'Downloaded containerd.tar.gz is not a gzip archive.'
+            }
+          }
+
           if($$CONTAINERD_URL -ne ""){
             # If the URL is set to "latest", we will query the GitHub API for the latest containerd release
             if ($$CONTAINERD_URL.ToLower() -eq "latest") {
@@ -290,7 +322,6 @@ kind: Cluster
 metadata:
   labels:
     containerd-logger: enabled
-    csi-proxy: enabled
     metrics-server: enabled
   name: ${CLUSTER_NAME}
   namespace: default
@@ -485,6 +516,9 @@ metadata:
 spec:
   template:
     spec:
+      additionalTags:
+        AzSecPackAutoConfigReady: "true"
+        azsecpack: nonprod    
       dataDisks:
       - diskSizeGB: 256
         lun: 0
@@ -501,7 +535,7 @@ spec:
       sshPublicKey: ${AZURE_SSH_PUBLIC_KEY_B64:=""}
       userAssignedIdentities:
       - providerID:  ${USER_IDENTITY}
-      vmSize: Standard_D2s_v3
+      vmSize: ${AZURE_CONTROL_PLANE_MACHINE_TYPE:-"Standard_D2s_v3"}
 ---
 apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
 kind: AzureMachineTemplate
@@ -518,6 +552,10 @@ spec:
     spec:
       identity: UserAssigned
       image:
+        computeGallery:
+          name: "${GALLERY_IMAGE_NAME:=capi-win-2025-containerd}"
+          gallery: "ClusterAPI-f72ceb4f-5159-4c26-a0fe-2ea738f0d019"
+          version: "${IMAGE_VERSION:=latest}"
       osDisk:
         cachingType: ReadWrite
         diskSizeGB: 128

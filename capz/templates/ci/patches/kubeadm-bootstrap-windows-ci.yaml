@@ -7,22 +7,57 @@
       Stop-Service kubelet -Force
 
       $$CI_VERSION="${CI_VERSION}"
+      $$ci_url="https://storage.googleapis.com/k8s-release-dev/ci/$$CI_VERSION/bin/windows/amd64"
+
+      # PowerShell expands $null to empty; clusterctl requires nonempty defaults for unset variables.
+      $$arch="${WINDOWS_HPC_ARCH:-amd64}"
+      $$kubeProxyImage="docker.io/sigwindowstools/kube-proxy:v1.23.1-calico-hostprocess"
+      $$curlHeaders=@()
+      if ($$arch -eq "arm64") {
+        $$ci_url="${WINDOWS_KUBERNETES_BIN_URL:-$null}"
+        $$kubeProxyImage="${WINDOWS_KUBE_PROXY_IMAGE:-$null}"
+        if ($$ci_url -eq "" -or $$kubeProxyImage -eq "") {
+          throw "WINDOWS_KUBERNETES_BIN_URL and WINDOWS_KUBE_PROXY_IMAGE must identify Windows ARM64 artifacts."
+        }
+        $$identityResourceId="${USER_IDENTITY:-$null}"
+        if ($$identityResourceId -eq '') {
+          throw 'USER_IDENTITY must identify the worker managed identity.'
+        }
+        $$tokenUri='http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F&mi_res_id=' + [uri]::EscapeDataString($$identityResourceId)
+        $$accessToken=(Invoke-RestMethod -Headers @{Metadata='true'} -Uri $$tokenUri).access_token
+        if ([string]::IsNullOrEmpty($$accessToken)) {
+          throw 'Unable to acquire a Storage access token from IMDS.'
+        }
+        $$curlHeaders=@('-H', "Authorization: Bearer $$accessToken", '-H', 'x-ms-version: 2023-11-03')
+      } elseif ($$arch -ne "amd64") {
+        throw "Unsupported Windows architecture: $$arch"
+      }
+
       if($$CI_VERSION -ne "")
       {
         $$binaries=@("kubeadm", "kubectl", "kubelet", "kube-proxy")
-        $$ci_url="https://storage.googleapis.com/k8s-release-dev/ci/$$CI_VERSION/bin/windows/amd64"
         foreach ( $$binary in $$binaries )
         {
           echo "downloading binary: $$ci_url/$$binary.exe"
-          curl.exe --retry 10 --retry-delay 5 "$$ci_url/$$binary.exe" --output "c:/k/$$binary.exe"
+          $$destination="c:/k/$$binary.exe"
+          curl.exe --fail --retry 10 --retry-delay 5 -L "$$ci_url/$$binary.exe" @curlHeaders --output $$destination
+          if ($$LASTEXITCODE -ne 0) {
+            throw "Failed to download $$ci_url/$$binary.exe."
+          }
+          if ($$arch -eq "arm64") {
+            $$signature=[System.IO.File]::ReadAllBytes($$destination)[0..1]
+            if ($$signature[0] -ne 0x4D -or $$signature[1] -ne 0x5A) {
+              throw "Downloaded $$binary.exe is not a Windows executable."
+            }
+          }
         }
       }
 
       # Tag it to the ci version.  The image knows how to use the copy locally with the configmap
       # that is applied at at this stage (windows-kubeproxy-ci.yaml)
       # use containerd local service vs transfer service until transfer service stabalizes in containerd 2.0
-      ctr.exe -n k8s.io images pull --local docker.io/sigwindowstools/kube-proxy:v1.23.1-calico-hostprocess
-      ctr.exe -n k8s.io images tag docker.io/sigwindowstools/kube-proxy:v1.23.1-calico-hostprocess "docker.io/sigwindowstools/kube-proxy:${CI_VERSION/+/_}-calico-hostprocess"
+      ctr.exe -n k8s.io images pull --local $$kubeProxyImage
+      ctr.exe -n k8s.io images tag $$kubeProxyImage "docker.io/sigwindowstools/kube-proxy:${CI_VERSION/+/_}-calico-hostprocess"
 
       echo "kubeadm version: "
       kubeadm.exe version -o=short

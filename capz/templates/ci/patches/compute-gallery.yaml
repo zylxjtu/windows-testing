@@ -8,10 +8,11 @@ metadata:
 spec:
   template:
     spec:
+      disableVMBootstrapExtension: true
       image:
         computeGallery:
-          subscriptionID: "${AZURE_SUBSCRIPTION_ID:=46678f10-4bbb-447e-98e8-d2829589f2d8}"
-          resourceGroup: "${AZURE_RESOURCE_GROUP:=cluster-api-gallery}"
-          gallery: "${GALLERY_NAME:=community_gallery}"
-          name: "${GALLERY_IMAGE_NAME:=capi-win-2022-containerd}"
-          version: "${IMAGE_VERSION:=latest}"
+          subscriptionID: "${WINDOWS_GALLERY_SUBSCRIPTION_ID}"
+          resourceGroup: "${WINDOWS_GALLERY_RESOURCE_GROUP}"
+          gallery: "${WINDOWS_GALLERY_NAME}"
+          name: "${WINDOWS_GALLERY_IMAGE_NAME}"
+          version: "${WINDOWS_GALLERY_IMAGE_VERSION}"

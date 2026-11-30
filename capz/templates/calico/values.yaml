@@ -2,6 +2,8 @@ installation:
   registry: capzcicommunity.azurecr.io
   cni:
     type: Calico
+  registry: wcctpublic.azurecr.io/
+  imagePath: calico
   calicoNetwork:
     bgp: Disabled
     mtu: 1350

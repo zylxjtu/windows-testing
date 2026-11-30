@@ -51,6 +51,38 @@ spec:
           }
 
           $$CONTAINERD_URL="${WINDOWS_CONTAINERD_URL}"
+
+          function Download-ContainerdArchive($$uri, $$destination) {
+            $$downloadUri = [uri]$$uri
+            $$storageHost = '${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net'
+            $$curlHeaders = @()
+
+            if ($$downloadUri.Host -eq $$storageHost) {
+              $$identityResourceId='${USER_IDENTITY}'
+              if ($$identityResourceId -eq '') {
+                throw 'USER_IDENTITY must identify the worker managed identity.'
+              }
+
+              $$tokenUri='http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F&mi_res_id=' + [uri]::EscapeDataString($$identityResourceId)
+              $$accessToken=(Invoke-RestMethod -Headers @{Metadata='true'} -Uri $$tokenUri).access_token
+              if ($$accessToken -eq '') {
+                throw 'Unable to acquire a Storage access token from IMDS.'
+              }
+
+              $$curlHeaders = @('-H', "Authorization: Bearer $$accessToken", '-H', 'x-ms-version: 2023-11-03')
+            }
+
+            curl.exe --fail --retry 10 --retry-delay 5 -L $$uri @curlHeaders --output $$destination
+            if ($$LASTEXITCODE -ne 0) {
+              throw "Failed to download $$uri."
+            }
+
+            $$signature=[System.IO.File]::ReadAllBytes($$destination)[0..1]
+            if ($$signature[0] -ne 0x1F -or $$signature[1] -ne 0x8B) {
+              throw 'Downloaded containerd.tar.gz is not a gzip archive.'
+            }
+          }
+
           if($$CONTAINERD_URL -ne ""){
             # If the URL is set to "latest", we will query the GitHub API for the latest containerd release
             if ($$CONTAINERD_URL.ToLower() -eq "latest") {
@@ -270,22 +302,57 @@ spec:
           Stop-Service kubelet -Force
 
           $$CI_VERSION="${CI_VERSION}"
+          $$ci_url="https://storage.googleapis.com/k8s-release-dev/ci/$$CI_VERSION/bin/windows/amd64"
+
+          # PowerShell expands $null to empty; clusterctl requires nonempty defaults for unset variables.
+          $$arch="${WINDOWS_HPC_ARCH:-amd64}"
+          $$kubeProxyImage="docker.io/sigwindowstools/kube-proxy:v1.23.1-calico-hostprocess"
+          $$curlHeaders=@()
+          if ($$arch -eq "arm64") {
+            $$ci_url="${WINDOWS_KUBERNETES_BIN_URL:-$null}"
+            $$kubeProxyImage="${WINDOWS_KUBE_PROXY_IMAGE:-$null}"
+            if ($$ci_url -eq "" -or $$kubeProxyImage -eq "") {
+              throw "WINDOWS_KUBERNETES_BIN_URL and WINDOWS_KUBE_PROXY_IMAGE must identify Windows ARM64 artifacts."
+            }
+            $$identityResourceId="${USER_IDENTITY:-$null}"
+            if ($$identityResourceId -eq '') {
+              throw 'USER_IDENTITY must identify the worker managed identity.'
+            }
+            $$tokenUri='http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F&mi_res_id=' + [uri]::EscapeDataString($$identityResourceId)
+            $$accessToken=(Invoke-RestMethod -Headers @{Metadata='true'} -Uri $$tokenUri).access_token
+            if ([string]::IsNullOrEmpty($$accessToken)) {
+              throw 'Unable to acquire a Storage access token from IMDS.'
+            }
+            $$curlHeaders=@('-H', "Authorization: Bearer $$accessToken", '-H', 'x-ms-version: 2023-11-03')
+          } elseif ($$arch -ne "amd64") {
+            throw "Unsupported Windows architecture: $$arch"
+          }
+
           if($$CI_VERSION -ne "")
           {
             $$binaries=@("kubeadm", "kubectl", "kubelet", "kube-proxy")
-            $$ci_url="https://storage.googleapis.com/k8s-release-dev/ci/$$CI_VERSION/bin/windows/amd64"
             foreach ( $$binary in $$binaries )
             {
               echo "downloading binary: $$ci_url/$$binary.exe"
-              curl.exe --retry 10 --retry-delay 5 "$$ci_url/$$binary.exe" --output "c:/k/$$binary.exe"
+              $$destination="c:/k/$$binary.exe"
+              curl.exe --fail --retry 10 --retry-delay 5 -L "$$ci_url/$$binary.exe" @curlHeaders --output $$destination
+              if ($$LASTEXITCODE -ne 0) {
+                throw "Failed to download $$ci_url/$$binary.exe."
+              }
+              if ($$arch -eq "arm64") {
+                $$signature=[System.IO.File]::ReadAllBytes($$destination)[0..1]
+                if ($$signature[0] -ne 0x4D -or $$signature[1] -ne 0x5A) {
+                  throw "Downloaded $$binary.exe is not a Windows executable."
+                }
+              }
             }
           }
 
           # Tag it to the ci version.  The image knows how to use the copy locally with the configmap
           # that is applied at at this stage (windows-kubeproxy-ci.yaml)
           # use containerd local service vs transfer service until transfer service stabalizes in containerd 2.0
-          ctr.exe -n k8s.io images pull --local docker.io/sigwindowstools/kube-proxy:v1.23.1-calico-hostprocess
-          ctr.exe -n k8s.io images tag docker.io/sigwindowstools/kube-proxy:v1.23.1-calico-hostprocess "docker.io/sigwindowstools/kube-proxy:${CI_VERSION/+/_}-calico-hostprocess"
+          ctr.exe -n k8s.io images pull --local $$kubeProxyImage
+          ctr.exe -n k8s.io images tag $$kubeProxyImage "docker.io/sigwindowstools/kube-proxy:${CI_VERSION/+/_}-calico-hostprocess"
 
           echo "kubeadm version: "
           kubeadm.exe version -o=short
@@ -300,22 +367,32 @@ spec:
       - content: |
           $ErrorActionPreference = 'Stop'
 
-          Write-Host "Attempting to log in to Azure with managed identity"
-          az login --identity > $null 2>&1
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Logged in Azure with managed identity"
-            Write-Host "Use OOT credential provider"
-            mkdir C:\var\lib\kubelet\credential-provider
-            az storage blob download --blob-url "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/azure-acr-credential-provider.exe" -f C:\var\lib\kubelet\credential-provider\acr-credential-provider --auth-mode login
-            cp C:\var\lib\kubelet\credential-provider\acr-credential-provider C:\var\lib\kubelet\credential-provider\acr-credential-provider.exe
-            az storage blob download --blob-url "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/credential-provider-config.yaml" -f C:\var\lib\kubelet\credential-provider-config.yaml --auth-mode login
-          } else {
-            Write-Host "Using curl to download the OOT credential provider"
-            mkdir C:\var\lib\kubelet\credential-provider
-            curl.exe --retry 10 --retry-delay 5 -L "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/azure-acr-credential-provider.exe" --output C:\var\lib\kubelet\credential-provider\acr-credential-provider
-            cp C:\var\lib\kubelet\credential-provider\acr-credential-provider C:\var\lib\kubelet\credential-provider\acr-credential-provider.exe
-            curl.exe --retry 10 --retry-delay 5 -L "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/credential-provider-config.yaml" --output C:\var\lib\kubelet\credential-provider-config.yaml
+          $$identityResourceId='${USER_IDENTITY}'
+          if ($$identityResourceId -eq '') {
+            throw 'USER_IDENTITY must identify the worker managed identity.'
           }
+
+          $$tokenUri='http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F&mi_res_id=' + [uri]::EscapeDataString($$identityResourceId)
+          $$accessToken=(Invoke-RestMethod -Headers @{Metadata='true'} -Uri $$tokenUri).access_token
+          if ($$accessToken -eq '') {
+            throw 'Unable to acquire a Storage access token from IMDS.'
+          }
+
+          function Download-PrivateBlob($$uri, $$destination) {
+            curl.exe --fail --retry 10 --retry-delay 5 -L $$uri `
+              -H "Authorization: Bearer $$accessToken" `
+              -H 'x-ms-version: 2023-11-03' `
+              --output $$destination
+            if ($$LASTEXITCODE -ne 0) {
+              throw "Failed to download $$uri."
+            }
+          }
+
+          mkdir C:\var\lib\kubelet\credential-provider
+          $$artifactBaseUri="https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}"
+          Download-PrivateBlob "$$artifactBaseUri/azure-acr-credential-provider.exe" C:\var\lib\kubelet\credential-provider\acr-credential-provider
+          cp C:\var\lib\kubelet\credential-provider\acr-credential-provider C:\var\lib\kubelet\credential-provider\acr-credential-provider.exe
+          Download-PrivateBlob "$$artifactBaseUri/credential-provider-config.yaml" C:\var\lib\kubelet\credential-provider-config.yaml
         path: C:/oot-cred-provider.ps1
         permissions: "0744"
       joinConfiguration:
@@ -352,7 +429,6 @@ metadata:
   labels:
     cni: ${CLUSTER_NAME}-calico
     containerd-logger: enabled
-    csi-proxy: enabled
     metrics-server: enabled
   name: ${CLUSTER_NAME}
   namespace: default
@@ -527,25 +603,37 @@ spec:
         set -o nounset
         set -o pipefail
         set -o errexit
-        [[ $(id -u) != 0 ]] && SUDO="sudo" || SUDO=""
 
-        # Run the az login command with managed identity
-        if az login --identity > /dev/null 2>&1; then
-          echo "Logged in Azure with managed identity"
-          echo "Use OOT credential provider"
-          mkdir -p /var/lib/kubelet/credential-provider
-          az storage blob download --blob-url "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/azure-acr-credential-provider" -f /var/lib/kubelet/credential-provider/acr-credential-provider --auth-mode login
-          chmod 755 /var/lib/kubelet/credential-provider/acr-credential-provider
-          az storage blob download --blob-url "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/credential-provider-config.yaml" -f /var/lib/kubelet/credential-provider-config.yaml --auth-mode login
-          chmod 644 /var/lib/kubelet/credential-provider-config.yaml
-        else
-          echo "Using curl to download the OOT credential provider"
-          mkdir -p /var/lib/kubelet/credential-provider
-          curl --retry 10 --retry-delay 5 -w "response status code is %{http_code}" -Lo /var/lib/kubelet/credential-provider/acr-credential-provider "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/azure-acr-credential-provider"
-          chmod 755 /var/lib/kubelet/credential-provider/acr-credential-provider
-          curl --retry 10 --retry-delay 5 -w "response status code is %{http_code}" -Lo /var/lib/kubelet/credential-provider-config.yaml "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/credential-provider-config.yaml"
-          chmod 644 /var/lib/kubelet/credential-provider-config.yaml
+        # Download the OOT credential provider artifacts from the CI storage account.
+        # az CLI is not present on the control plane image and the storage account no
+        # longer allows anonymous access, so authenticate directly against IMDS using the
+        # node's user-assigned managed identity and pull the blobs with curl --fail.
+        # The identity must have the "Storage Blob Data Reader" role on ${AZURE_STORAGE_ACCOUNT}.
+        echo "Downloading OOT credential provider using managed identity via IMDS"
+        mkdir -p /var/lib/kubelet/credential-provider
+
+        imds_token=$(curl --retry 10 --retry-delay 5 --fail -sS -H "Metadata: true" \
+          "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fstorage.azure.com%2F" \
+          | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
+
+        if [[ -z "$${imds_token}" ]]; then
+          echo "ERROR: failed to obtain an IMDS access token for Azure Storage" >&2
+          exit 1
         fi
+
+        download_blob() {
+          curl --retry 10 --retry-delay 5 --fail -sS \
+            -H "Authorization: Bearer $${imds_token}" \
+            -H "x-ms-version: 2019-12-12" \
+            -o "$2" \
+            "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/$1"
+        }
+
+        download_blob "azure-acr-credential-provider" /var/lib/kubelet/credential-provider/acr-credential-provider
+        chmod 755 /var/lib/kubelet/credential-provider/acr-credential-provider
+
+        download_blob "credential-provider-config.yaml" /var/lib/kubelet/credential-provider-config.yaml
+        chmod 644 /var/lib/kubelet/credential-provider-config.yaml
       owner: root:root
       path: /tmp/oot-cred-provider.sh
       permissions: "0744"
@@ -643,6 +731,9 @@ metadata:
 spec:
   template:
     spec:
+      additionalTags:
+        AzSecPackAutoConfigReady: "true"
+        azsecpack: nonprod
       dataDisks:
       - diskSizeGB: 256
         lun: 0
@@ -659,7 +750,7 @@ spec:
       sshPublicKey: ${AZURE_SSH_PUBLIC_KEY_B64:=""}
       userAssignedIdentities:
       - providerID: ${USER_IDENTITY}
-      vmSize: Standard_D2s_v3
+      vmSize: ${AZURE_CONTROL_PLANE_MACHINE_TYPE:-"Standard_D2s_v3"}
 ---
 apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
 kind: AzureMachineTemplate
@@ -674,14 +765,15 @@ spec:
       annotations:
         runtime: containerd
     spec:
+      disableVMBootstrapExtension: true
       identity: UserAssigned
       image:
         computeGallery:
-          gallery: ${GALLERY_NAME:=community_gallery}
-          name: ${GALLERY_IMAGE_NAME:=capi-win-2022-containerd}
-          resourceGroup: ${AZURE_RESOURCE_GROUP:=cluster-api-gallery}
-          subscriptionID: ${AZURE_SUBSCRIPTION_ID:=46678f10-4bbb-447e-98e8-d2829589f2d8}
-          version: ${IMAGE_VERSION:=latest}
+          gallery: ${WINDOWS_GALLERY_NAME}
+          name: ${WINDOWS_GALLERY_IMAGE_NAME}
+          resourceGroup: ${WINDOWS_GALLERY_RESOURCE_GROUP}
+          subscriptionID: ${WINDOWS_GALLERY_SUBSCRIPTION_ID}
+          version: ${WINDOWS_GALLERY_IMAGE_VERSION}
       osDisk:
         cachingType: ReadWrite
         diskSizeGB: 128

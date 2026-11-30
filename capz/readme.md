@@ -76,11 +76,22 @@ export AZURE_SSH_PUBLIC_KEY_FILE="$HOME/.ssh/id_rsa.pub"
 | `SKIP_CLEANUP` | If set to `true` don't delete the cluster / resource group after script executions |
 | `SCHEDULER_FEATURE_GATES` | Comma-separated list of feature-gates and their values to pass to the kube-scheduler (Defaults to "") |
 | `WINDOWS_CONTAINERD_URL` | URL to a containerd release tarball to use for the Windows nodes (defaults to containerd v1.7.0) |
+| `WINDOWS_HPC_ARCH` | Windows worker architecture (`amd64` by default, or `arm64`) |
+| `WINDOWS_KUBERNETES_BIN_URL` | Required for ARM64: private Azure Blob directory containing `kubeadm.exe`, `kubectl.exe`, `kubelet.exe`, and `kube-proxy.exe` for the tested Kubernetes version |
+| `WINDOWS_KUBE_PROXY_IMAGE` | Required for ARM64: kube-proxy HostProcess image used by the worker binary installer |
 | `WINDOWS_KPNG` | If specified, will create a cluster using an out-of-tree kube-proxy implementation from [k-sigs/windows-service-proxy](https://github.com/kubernetes-sigs/windows-service-proxy) |
 | `WINDOWS_SERVER_VERSION` | Set to `windows-2019` (default) or `windows-2022` to test Windows Server 2019 or Windows Server 2022 |
 | `WINDOWS_WORKER_MACHINE_COUNT` | Number of **Windows** worker nodes to provision in the cluster (Defaults to 2) |
 | `USER_IDENTITY` | Cloud provider managed identity name to be applied to the worker nodes (Defaults to "cloud-provider-user-identity" |
 | `CI_RG` | Resource group with pre-created resources used in CI.  Example is the cloud provider managed identity or GMSA identities that need to be created before the scripts are run (Defaults to `capz-ci`) |
+
+The CI and PR templates have separate Windows binary installer patches with
+matching architecture support. AMD64 workers
+use the existing public CI binaries or PR build artifacts, while ARM64 workers
+use `WINDOWS_KUBERNETES_BIN_URL` and authenticate with the worker identity
+identified by `USER_IDENTITY`. That identity needs Storage Blob Data Reader access.
+For ARM64 presubmits, publish binaries from the PR revision to the configured
+directory before running the job.
 
 ## GMSA support
 

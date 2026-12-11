@@ -1,0 +1,12 @@
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: AzureMachineTemplate
+metadata:
+  name: ${CLUSTER_NAME}-control-plane
+  namespace: default
+spec:
+  template:
+    spec:
+      networkInterfaces:
+      - subnetName: control-plane-subnet
+        # Azure CNI gives each pod a secondary NIC IP: 1 primary + 110 (default kubelet maxPods).
+        privateIPConfigs: 111

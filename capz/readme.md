@@ -65,8 +65,10 @@ export AZURE_SSH_PUBLIC_KEY_FILE="$HOME/.ssh/id_rsa.pub"
 | ENV variable | Description |
 | ------------- | ------------ |
 | `API_SERVER_FEATURE_GATES` | Comma-separated list of feature-gates and their values to pass to the kube-apiserver (Defaults to "") |
+| `AZURE_CNI_VERSION` | [Azure CNI release](https://github.com/Azure/azure-container-networking/releases) installed on Windows nodes when `NETWORK_PLUGIN=azure-cni` (Defaults to `v1.6.21`) |
 | `AZURE_LOCATION` | The azure region to deploy resources into. If not specified a random region will be selected) |
 | `KUBERNETES_VERSION` | Valid values are `latest` (default) and  `latest-1.xx` where x is valid kubernetes minor version such as `latest-1.24` |
+| `NETWORK_PLUGIN` | Set to `calico` (default) or `azure-cni`. See [Azure CNI support](#azure-cni-support) |
 | `NODE_FEATURE_GATES` | Comma-seperated list of feature-gates and their values to pass to the kubelet (Defaults to "") |
 | `NODE_MACHINE_TYPE` | The [Azure vm size](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes) to use for the nodes |
 | `RUN_SERIAL_TESTS` | If set to `true` then serial slow tests will be run with default ginkgo settings |
@@ -76,8 +78,9 @@ export AZURE_SSH_PUBLIC_KEY_FILE="$HOME/.ssh/id_rsa.pub"
 | `SKIP_CLEANUP` | If set to `true` don't delete the cluster / resource group after script executions |
 | `SCHEDULER_FEATURE_GATES` | Comma-separated list of feature-gates and their values to pass to the kube-scheduler (Defaults to "") |
 | `WINDOWS_CONTAINERD_URL` | URL to a containerd release tarball to use for the Windows nodes (defaults to containerd v1.7.0) |
+| `WINDOWS_KUBE_PROXY_IMAGE` | HostProcess container image for the Windows kube-proxy DaemonSet when `NETWORK_PLUGIN=azure-cni`. The DaemonSet runs the node's CI-built `C:\k\kube-proxy.exe` (Defaults to `wcctpublic.azurecr.io/kube-proxy:v1.37.0-hostprocess`) |
 | `WINDOWS_KPNG` | If specified, will create a cluster using an out-of-tree kube-proxy implementation from [k-sigs/windows-service-proxy](https://github.com/kubernetes-sigs/windows-service-proxy) |
-| `WINDOWS_SERVER_VERSION` | Set to `windows-2019` (default) or `windows-2022` to test Windows Server 2019 or Windows Server 2022 |
+| `WINDOWS_SERVER_VERSION` | Set to `windows-2019` (default), `windows-2022` or `windows-2025` to test Windows Server 2019, 2022 or 2025. With `NETWORK_PLUGIN=azure-cni` the default is `windows-2025` and `windows-2019` is not supported |
 | `WINDOWS_WORKER_MACHINE_COUNT` | Number of **Windows** worker nodes to provision in the cluster (Defaults to 2) |
 | `USER_IDENTITY` | Cloud provider managed identity name to be applied to the worker nodes (Defaults to "cloud-provider-user-identity" |
 | `CI_RG` | Resource group with pre-created resources used in CI.  Example is the cloud provider managed identity or GMSA identities that need to be created before the scripts are run (Defaults to `capz-ci`) |
@@ -87,6 +90,16 @@ export AZURE_SSH_PUBLIC_KEY_FILE="$HOME/.ssh/id_rsa.pub"
 Set the environment variable `GMSA=true`.
 
 This requires additional set up in the Azure Subscriptions. See the readme in [gmsa folder](gmsa/readme.md).
+
+## Azure CNI support
+
+Set the environment variable `NETWORK_PLUGIN=azure-cni` to use [Azure CNI](https://github.com/Azure/azure-container-networking) instead of Calico. Pods get IP addresses from the Azure virtual network.
+
+- Windows nodes install Azure CNI and create its HNS network `azure` during bootstrap, before joining the cluster (see [templates/networking/azure-cni](templates/networking/azure-cni)). The Linux control plane uses the CAPZ Azure CNI addon.
+- Windows kube-proxy runs with Direct Server Return from [templates/azure-cni/kube-proxy.yaml](templates/azure-cni/kube-proxy.yaml). This requires Kubernetes v1.33 or later.
+- Each node NIC gets 111 IP configurations (1 primary and 110 for pods), so `MAX_PODS` must not be greater than 110.
+- Windows Server 2022 or later is required, and `WINDOWS_SERVER_VERSION` defaults to `windows-2025`. Windows Server 2019 is not supported.
+- Only the CI template (`windows-azure-cni-ci.yaml`) is available. Kubernetes source builds (PR jobs) and `GMSA=true` are not supported.
 
 ## Testing custom Kubernetes components
 

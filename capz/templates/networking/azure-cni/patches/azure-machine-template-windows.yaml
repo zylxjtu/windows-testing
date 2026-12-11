@@ -1,0 +1,13 @@
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: AzureMachineTemplate
+metadata:
+  name: ${CLUSTER_NAME}-md-win
+  namespace: default
+spec:
+  template:
+    spec:
+      networkInterfaces:
+      - subnetName: node-subnet
+        # Azure CNI gives each pod a secondary NIC IP: 1 primary + 110 (default kubelet maxPods).
+        # MAX_PODS must not exceed 110, or pods fail with IPAM exhaustion.
+        privateIPConfigs: 111

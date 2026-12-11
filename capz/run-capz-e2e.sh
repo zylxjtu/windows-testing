@@ -26,6 +26,16 @@ main() {
     export KUBERNETES_VERSION="${KUBERNETES_VERSION:-"latest"}"
     export CONTROL_PLANE_MACHINE_COUNT="${AZURE_CONTROL_PLANE_MACHINE_COUNT:-"1"}"
     export WINDOWS_WORKER_MACHINE_COUNT="${WINDOWS_WORKER_MACHINE_COUNT:-"2"}"
+    # Workload cluster network plugin: calico (default) or azure-cni (Windows Server 2022 or later).
+    export NETWORK_PLUGIN="${NETWORK_PLUGIN:-"calico"}"
+    if [[ "${NETWORK_PLUGIN}" == "azure-cni" ]]; then
+        export WINDOWS_SERVER_VERSION="${WINDOWS_SERVER_VERSION:-"windows-2025"}"
+        export TEMPLATE="${TEMPLATE:-"windows-azure-cni-ci.yaml"}"
+        export WINDOWS_KUBE_PROXY_IMAGE="${WINDOWS_KUBE_PROXY_IMAGE:-"wcctpublic.azurecr.io/kube-proxy:v1.37.0-hostprocess"}"
+    elif [[ "${NETWORK_PLUGIN}" != "calico" ]]; then
+        log "ERROR: Unsupported NETWORK_PLUGIN: ${NETWORK_PLUGIN} (supported: calico, azure-cni)" >&2
+        return 1
+    fi
     export WINDOWS_SERVER_VERSION="${WINDOWS_SERVER_VERSION:-"windows-2019"}"
     export WINDOWS_CONTAINERD_URL="${WINDOWS_CONTAINERD_URL:-"https://github.com/containerd/containerd/releases/download/v2.3.5/containerd-2.3.5-windows-amd64.tar.gz"}"
     export GMSA="${GMSA:-""}" 
@@ -55,6 +65,10 @@ main() {
     set_ci_version
     IS_PRESUBMIT="$(capz::util::should_build_kubernetes)"
     echo "IS_PRESUBMIT=$IS_PRESUBMIT"
+    if [[ "${NETWORK_PLUGIN}" == "azure-cni" && ( "${IS_PRESUBMIT}" == "true" || "${GMSA}" == "true" || "${GALLERY_IMAGE_NAME}" == *2019* ) ]]; then
+        log "ERROR: NETWORK_PLUGIN=azure-cni requires Windows Server 2022 or later (GALLERY_IMAGE_NAME=${GALLERY_IMAGE_NAME}) and is not supported with Kubernetes source builds or GMSA" >&2
+        return 1
+    fi
     set_kube_proxy_image_version
     if [[ "${IS_PRESUBMIT}" == "true" ]]; then
         "${CAPZ_DIR}/scripts/ci-build-kubernetes.sh";
@@ -411,6 +425,32 @@ apply_workload_configuration(){
     log "wait for cluster to stabilize"
     timeout --foreground 300 bash -c "until kubectl get --raw /version --request-timeout 5s > /dev/null 2>&1; do sleep 3; done"
 
+    if [[ "${NETWORK_PLUGIN}" == "azure-cni" ]]; then
+        install_azure_cni
+    else
+        install_calico
+    fi
+
+    # apply additional helper manifests (logger etc)
+    if [[ -n "$CONTAINERD_LOGGER" ]]; then
+        kubectl apply -f "${CAPZ_DIR}"/templates/addons/windows/containerd-logging/containerd-logger.yaml
+    fi
+    kubectl apply -f "${CAPZ_DIR}"/templates/addons/windows/csi-proxy/csi-proxy.yaml
+    kubectl apply -f "${CAPZ_DIR}"/templates/addons/metrics-server/metrics-server.yaml
+}
+
+install_azure_cni(){
+    # Windows nodes install Azure CNI during bootstrap (templates/networking/azure-cni).
+    log "installing azure cni"
+    kubectl apply -f "${CAPZ_DIR}"/templates/addons/azure-cni-v1.yaml
+
+    log "installing kube-proxy for windows"
+    local api_server_url
+    api_server_url=$(kubectl config view -o json | jq -r '.clusters[0].cluster.server')
+    API_SERVER_URL="${api_server_url}" "$TOOLS_BIN_DIR"/clusterctl generate yaml --from "${SCRIPT_ROOT}"/templates/azure-cni/kube-proxy.yaml | kubectl apply -f -
+}
+
+install_calico(){
     log "installing calico"
     "$TOOLS_BIN_DIR"/helm repo add projectcalico https://docs.tigera.io/calico/charts
     kubectl create ns calico-system
@@ -445,12 +485,6 @@ EOF
     # A patch is needed to tell kube-proxy to use CI binaries. 
     kubectl apply -f "${CAPZ_DIR}"/templates/test/ci/patches/windows-kubeproxy-ci.yaml
     kubectl rollout restart ds -n kube-system kube-proxy-windows
-    # apply additional helper manifests (logger etc)
-    if [[ -n "$CONTAINERD_LOGGER" ]]; then
-        kubectl apply -f "${CAPZ_DIR}"/templates/addons/windows/containerd-logging/containerd-logger.yaml
-    fi
-    kubectl apply -f "${CAPZ_DIR}"/templates/addons/windows/csi-proxy/csi-proxy.yaml
-    kubectl apply -f "${CAPZ_DIR}"/templates/addons/metrics-server/metrics-server.yaml
 }
 
 apply_cloud_provider_azure() {

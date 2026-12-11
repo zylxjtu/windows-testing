@@ -1,0 +1,798 @@
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+kind: KubeadmConfigTemplate
+metadata:
+  name: ${CLUSTER_NAME}-md-win
+  namespace: default
+spec:
+  template:
+    spec:
+      files:
+      - contentFrom:
+          secret:
+            key: worker-node-azure.json
+            name: ${CLUSTER_NAME}-md-win-azure-json
+        owner: root:root
+        path: c:/k/azure.json
+        permissions: "0644"
+      - content: |
+          # /tmp is assumed created and required for upstream e2e tests to pass
+          New-Item -ItemType Directory -Force -Path C:\tmp\
+        path: C:/create-temp-folder.ps1
+        permissions: "0744"
+      - content: |
+          $ErrorActionPreference = 'Stop'
+          function Convert-ContainerdCniBinDir {
+            param([string]$ConfigContent)
+
+            $cniSectionPattern = '(?ms)^[ \t]*\[plugins\.(?:"io\.containerd\.cri\.v1\.runtime"|''io\.containerd\.cri\.v1\.runtime'')\.cni\][ \t]*(?:#.*)?\r?\n.*?(?=^[ \t]*\[|\z)'
+            $cniSectionMatch = [regex]::Match($ConfigContent, $cniSectionPattern)
+            if (-not $cniSectionMatch.Success) {
+              throw "Could not locate the containerd CRI CNI section"
+            }
+
+            $cniSection = $cniSectionMatch.Value
+            if ($cniSection -match '(?m)^[ \t]*bin_dirs[ \t]*=') {
+              return $ConfigContent
+            }
+
+            $binDirPattern = '(?m)^([ \t]*)bin_dir[ \t]*=[ \t]*("[^"\r\n]*"|''[^''\r\n]*'')([ \t]*(?:#.*)?)(\r?)$'
+            $binDirRegex = [regex]::new($binDirPattern)
+            if (-not $binDirRegex.IsMatch($cniSection)) {
+              throw "Could not locate the containerd CNI bin directory setting"
+            }
+
+            $updatedCniSection = $binDirRegex.Replace($cniSection, '$1bin_dirs = [$2]$3$4', 1)
+            return $ConfigContent.Remove($cniSectionMatch.Index, $cniSectionMatch.Length).Insert($cniSectionMatch.Index, $updatedCniSection)
+          }
+
+          $$CONTAINERD_URL="${WINDOWS_CONTAINERD_URL}"
+          if($$CONTAINERD_URL -ne ""){
+            # If the URL is set to "latest", we will query the GitHub API for the latest containerd release
+            if ($$CONTAINERD_URL.ToLower() -eq "latest") {
+              Write-Output "Fetching latest containerd release from GitHub..."
+              $releaseInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/containerd/containerd/releases/latest" -UseBasicParsing
+              $asset = $releaseInfo.assets | Where-Object { $_.name -like "*windows-amd64.tar.gz" } | Select-Object -First 1
+              if ($null -eq $asset) {
+                throw "Could not find a Windows containerd release asset in the latest GitHub release."
+              }
+              $$CONTAINERD_URL = $asset.browser_download_url
+            }
+            if ($$CONTAINERD_URL -notmatch 'containerd-(\d+\.\d+\.\d+[^/]*)-windows-amd64\.tar\.gz$') {
+              throw "Could not determine the requested containerd version from: $$CONTAINERD_URL"
+            }
+            $requestedVersion = "v" + $Matches[1]
+
+            # 1. Download and validate the archive before stopping any services.
+            echo "downloading containerd $requestedVersion from $$CONTAINERD_URL"
+            $archive = "c:/k/containerd.tar.gz"
+            curl.exe --fail --retry 10 --retry-delay 5 -L "$$CONTAINERD_URL" --output $archive
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download containerd: curl exit code $LASTEXITCODE" }
+            tar.exe -tzf $archive | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Downloaded containerd archive is invalid: tar exit code $LASTEXITCODE" }
+
+            # 2. Disable containerd before stopping it so SCM recovery cannot restart it mid-upgrade.
+            # Kubelet service depends on containerd service so make a best effort attempt to stop it.
+            Stop-Service kubelet -Force -ErrorAction SilentlyContinue
+            Set-Service containerd -StartupType Disabled
+            try {
+              # -NoWait so a hung StopPending cannot block; the bounded wait below enforces the timeout.
+              Stop-Service containerd -Force -NoWait
+            } catch {
+              # Stop can report error 1067 when containerd exits during shutdown; the wait below confirms it stopped.
+              Write-Output "Stop-Service containerd reported: $($_.Exception.Message)"
+            }
+
+            # 3. Wait for the service to stop and every containerd process to exit (covers recovery restarts).
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Get-Service containerd).Status -ne 'Stopped' -or (Get-Process -Name containerd -ErrorAction SilentlyContinue)) {
+              if ((Get-Date) -gt $deadline) {
+                throw "containerd did not stop within 60 seconds"
+              }
+              Start-Sleep -Seconds 1
+            }
+
+            # 4. Extract the new binaries.
+            $dir = "c:/Program Files/containerd"
+            Write-Output "Extracting new containerd binaries"
+            tar.exe -zxvf $archive -C $dir --strip-components 1
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract containerd: tar exit code $LASTEXITCODE" }
+
+            # 5. Verify the installed version exactly matches the requested version.
+            $containerdVersionOutput = & "$dir/containerd.exe" --version
+            if (($containerdVersionOutput -split '\s+') -notcontains $requestedVersion) {
+              throw "Installed containerd does not match requested $requestedVersion (got '$containerdVersionOutput')"
+            }
+            Write-Output "Installed containerd version: $containerdVersionOutput"
+
+            # Keep config compatible across containerd upgrades. Older releases and config v2 remain
+            # unchanged; for containerd 2.4+, convert legacy bin_dir in config v3 before startup.
+            # Remove this conversion after baked Windows images configure the CRI CNI plugin with
+            # bin_dirs instead of bin_dir.
+            $configPath = Join-Path $dir "config.toml"
+            if ($containerdVersionOutput -notmatch '\bv?(\d+)\.(\d+)\.(\d+)') {
+              throw "Could not determine installed containerd version from: $containerdVersionOutput"
+            }
+            $containerdVersion = [version]::new($Matches[1], $Matches[2], $Matches[3])
+
+            if ($containerdVersion -ge [version]"2.4.0") {
+              $configContent = [System.IO.File]::ReadAllText($configPath)
+              if ($configContent -match '(?m)^\s*version\s*=\s*3\s*(?:#.*)?$') {
+                $updatedConfigContent = Convert-ContainerdCniBinDir $configContent
+                if ($updatedConfigContent -eq $configContent) {
+                  Write-Output "Containerd CNI bin_dirs is already configured"
+                } else {
+                  [System.IO.File]::WriteAllText($configPath, $updatedConfigContent)
+                  Write-Output "Updated containerd CNI bin_dir to bin_dirs for containerd $containerdVersion"
+                }
+              }
+            }
+            # 6. Recreate the service with native file logging, restore automatic startup/recovery, and start it.
+            $logPath = "\var\log\containerd"
+            New-Item -ItemType Directory -Path $logPath -Force | Out-Null
+            $ContainerdCommandLine = '"c:\Program Files\containerd\containerd.exe" --register-service --log-file=c:\var\log\containerd\containerd.log'
+            Write-Output "Recreating containerd service: $ContainerdCommandLine"
+            $null = sc.exe delete containerd
+            for ($i = 0; $i -lt 20 -and (Get-Service -Name containerd -ErrorAction SilentlyContinue); $i++) {
+              Start-Sleep -Seconds 1
+            }
+            if (Get-Service -Name containerd -ErrorAction SilentlyContinue) {
+              throw "Failed to delete containerd service after 20 seconds"
+            }
+            cmd.exe /c $ContainerdCommandLine
+            if ($LASTEXITCODE -ne 0) { throw "Failed to register containerd service: exit code $LASTEXITCODE" }
+            Set-Service containerd -StartupType Automatic
+            sc.exe failure containerd reset= 86400 actions= restart/15000/restart/15000
+            if ($LASTEXITCODE -ne 0) { throw "Failed to configure containerd service recovery: exit code $LASTEXITCODE" }
+            Start-Service containerd
+            Write-Output "Successfully started containerd $requestedVersion with native file logging"
+          }
+          # Ensure sandbox_image includes Server 2025 variant for Hyper-V compatibility.
+          # pause:3.10 and 3.10.1 lack a Server 2025 manifest, causing Hyper-V UVMs to boot as
+          # Server 2022. containerd then selects the Server 2025 app image variant (based on host OS),
+          # resulting in HCS_E_IMAGE_MISMATCH when mounting 2025 layers inside a 2022 UVM.
+          # pause:3.10.2 includes Server 2025 and is backward-compatible with 2022.
+          if ("${HYPERV}" -eq "true") {
+            $configPath = "C:\Program Files\containerd\config.toml"
+            $configContent = [System.IO.File]::ReadAllText($configPath)
+            $updated = $$false
+            # Config v2 format (containerd 1.x style): sandbox_image = "registry.k8s.io/pause:X.Y.Z"
+            if ($configContent -match 'sandbox_image\s*=\s*"registry\.k8s\.io/pause:3\.10(\.1)?"') {
+              $configContent = $configContent -replace 'sandbox_image\s*=\s*"registry\.k8s\.io/pause:3\.10(\.1)?"', 'sandbox_image = "registry.k8s.io/pause:3.10.2"'
+              $updated = $$true
+            }
+            # Config v3 format (containerd 2.x style): sandbox = 'registry.k8s.io/pause:X.Y.Z'
+            if ($configContent -match "sandbox\s*=\s*'registry\.k8s\.io/pause:3\.10(\.1)?'") {
+              $configContent = $configContent -replace "sandbox\s*=\s*'registry\.k8s\.io/pause:3\.10(\.1)?'", "sandbox = 'registry.k8s.io/pause:3.10.2'"
+              $updated = $$true
+            }
+            if ($updated) {
+              [System.IO.File]::WriteAllText($configPath, $configContent)
+              Write-Output "Updated sandbox image to pause:3.10.2 for Server 2025 Hyper-V compatibility"
+              # Restart containerd so it picks up the new config and re-pins pause:3.10.2
+              # Note: kubelet is not running yet (this is a preKubeadmCommands script)
+              Restart-Service containerd
+              # Pre-pull pause:3.10.2 so containerd can use it for sandboxes immediately
+              Write-Output "Pre-pulling pause:3.10.2..."
+              ctr.exe -n k8s.io images pull registry.k8s.io/pause:3.10.2
+              Write-Output "Restarted containerd with new sandbox image"
+            }
+          }
+          containerd.exe --version
+          containerd-shim-runhcs-v1.exe --version
+        path: C:/replace-containerd.ps1
+        permissions: "0744"
+      - content: |
+          $ErrorActionPreference = "Stop"
+          $FileContent = Get-Content -Path "$env:SYSTEMDRIVE/var/lib/kubelet/kubeadm-flags.env"
+          $kubeAdmArgs = $FileContent.TrimStart('KUBELET_KUBEADM_ARGS=').Trim('"')
+
+          # Set the path to your kubelet config file
+          $configFile = "$env:SYSTEMDRIVE/var/lib/kubelet/config.yaml"
+          $content = Get-Content -Path $configFile
+          # Check if NodeLogQuery feature gate was specified for the cluster and if so, also enable it via kubelet config
+          if ($kubeAdmArgs.Contains("NodeLogQuery=true")) {
+              $content += "enableSystemLogQuery: true"
+          }
+          if ($kubeAdmArgs.Contains("WindowsGracefulNodeShutdown=true")) {
+            # Remove existing lines that match the settings
+            $content = $content | Where-Object { $_ -notmatch "^shutdownGracePeriod:" -and $_ -notmatch "^shutdownGracePeriodCriticalPods:" }
+            # Append new values at the end
+            $content += "shutdownGracePeriod: 1m"
+            $content += "shutdownGracePeriodCriticalPods: 20s"
+          }
+          # Override kubelet maxPods when MAX_PODS is set (envsubst at apply time).
+          if ("${MAX_PODS}" -ne "") {
+            $content = $content | Where-Object { $_ -notmatch "^maxPods:" }
+            $content += "maxPods: ${MAX_PODS}"
+          }
+
+          # Write the updated content back to the file
+          $content | Set-Content -Path $configFile -Encoding ascii
+        path: C:/updateKubeletConfig.ps1
+        permissions: "0744"
+      - content: |
+          # This script restarts the kubelet service.
+          # It supports both nssm and Windows service configurations,
+          # ensuring a smooth transition between service managers without interruption.
+          # This script will eventually be removed once nssm is no longer used.
+          $scriptPath = "$env:SYSTEMDRIVE/k/RestartKubelet.ps1"
+          if (Test-Path $scriptPath) {
+              Write-Host "Found RestartKubelet.ps1, executing..."
+              & $scriptPath
+          } else {
+              Write-Host "RestartKubelet.ps1 not found. Running fallback command..."
+              & "$env:SYSTEMDRIVE\k\nssm.exe" set kubelet start SERVICE_AUTO_START
+              # Actually restart the running kubelet so config.yaml changes take effect.
+              & "$env:SYSTEMDRIVE\k\nssm.exe" restart kubelet
+          }
+        path: C:/KubeletRestart_nssm_sc.ps1
+        permissions: "0744"
+      - content: |
+          mkdir -Force c:/localdumps
+          reg.exe add "HKLM\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps" /V DumpCount /t REG_DWORD /d 50 /f
+          reg.exe add "HKLM\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps" /V DumpType /t REG_DWORD /d 2 /f
+          reg.exe add "HKLM\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps" /V DumpFolder /t REG_EXPAND_SZ /d "c:/LocalDumps" /f
+          # Enable sftp so we can copy crash dump files during log collection of stfp
+          $sshd_config = "$env:ProgramData\ssh\sshd_config"
+          if (-not (Test-Path $sshd_config)) { mkdir -Force $sshd_config }
+          Add-Content -Path $sshd_config "Subsystem sftp              sftp-server.exe"
+          sc.exe stop sshd
+          sc.exe start sshd
+        path: C:/collect-hns-crashes.ps1
+        permissions: "0744"
+      - content: |
+          ${AZURE_SSH_PUBLIC_KEY:=""}
+        owner: root:root
+        path: C:/ProgramData/ssh/administrators_authorized_keys
+        permissions: "0640"
+      - content: |
+          $ErrorActionPreference = 'Continue'
+          $scriptUrl = 'https://raw.githubusercontent.com/kubernetes-sigs/windows-testing/master/scripts/install-registry-structure.ps1'
+          $scriptPath = 'C:/install-registry-structure.ps1'
+          Write-Host "Downloading install-registry-structure.ps1 from GitHub..."
+          curl.exe -sL $scriptUrl -o $scriptPath
+          if (-not (Test-Path $scriptPath)) {
+              Write-Error "Failed to download script from $scriptUrl"
+              exit 1
+          }
+          Write-Host "Running install-registry-structure.ps1..."
+          & $scriptPath
+        path: C:/setup-registry-structure.ps1
+        permissions: "0744"
+      - content: |
+          $ErrorActionPreference = 'Stop'
+
+          $version = "${AZURE_CNI_VERSION:=v1.6.21}"
+          $url = "https://github.com/Azure/azure-container-networking/releases/download/$version/azure-vnet-cni-windows-amd64-$version.zip"
+          # CNI directories configured in the image's containerd config.toml.
+          $binDir = "C:/opt/cni/bin"
+          $confDir = "C:/etc/cni/net.d"
+          $archive = "C:/k/azure-vnet-cni.zip"
+
+          Write-Output "downloading Azure CNI $version from $url"
+          curl.exe --fail --retry 10 --retry-delay 5 -L $url --output $archive
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Azure CNI: curl exit code $LASTEXITCODE" }
+          New-Item -ItemType Directory -Force -Path $binDir, $confDir | Out-Null
+          tar.exe -xf $archive -C $binDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract Azure CNI: tar exit code $LASTEXITCODE" }
+          Remove-Item -Force $archive
+          # The archive ships a sample conflist; the cluster-specific one is written to $confDir below.
+          Remove-Item -Force "$binDir/10-azure.conflist" -ErrorAction SilentlyContinue
+
+          # Azure CNI config. Its name is the HNS network (created below) that Azure CNI adds pods to
+          # and that kube-proxy uses (winkernel networkName).
+          # - DNS: kube-dns service IP from the default 10.96.0.0/12 service CIDR, then Azure DNS.
+          # - OutBoundNAT: no SNAT inside the CAPZ default VNet 10.0.0.0/8 (covers the service CIDR).
+          # - kube-proxy runs with DSR, so loopback DSR is on and no service-CIDR ROUTE policy is needed.
+          @'
+          {
+            "cniVersion": "0.3.0",
+            "name": "azure",
+            "adapterName": "",
+            "plugins": [
+              {
+                "type": "azure-vnet",
+                "capabilities": { "portMappings": true, "dns": true },
+                "ipam": { "type": "azure-vnet-ipam" },
+                "dns": { "Nameservers": [ "10.96.0.10", "168.63.129.16" ], "Search": [ "svc.cluster.local" ] },
+                "windowsSettings": { "enableLoopbackDSR": true },
+                "AdditionalArgs": [
+                  { "Name": "EndpointPolicy", "Value": { "Type": "OutBoundNAT", "ExceptionList": [ "10.0.0.0/8" ] } }
+                ]
+              }
+            ]
+          }
+          '@ | Set-Content -Path "$confDir/10-azure.conflist" -Encoding ascii
+
+          # Azure L2Bridge networking needs the Azure virtual gateway MAC for remote ARP (as AKS does).
+          $hnsState = 'HKLM:\SYSTEM\CurrentControlSet\Services\hns\State'
+          if (-not (Test-Path $hnsState)) { New-Item -Path $hnsState -Force | Out-Null }
+          Set-ItemProperty -Path $hnsState -Name SDNRemoteArpMacAddress -Value '12-34-56-78-9a-bc'
+          Restart-Service hns
+
+          # Create the HNS network "azure" now. Otherwise Azure CNI creates it on the first non-HostProcess
+          # pod, but all Windows add-ons here are HostProcess pods (they skip CNI), and kube-proxy waits for
+          # it. Azure CNI reuses an existing network with the conflist name and never deletes it. These are
+          # the settings Azure CNI uses: L2Bridge on the node NIC, its subnet, default route via the gateway.
+          $hnsApi = Add-Type -Namespace VmCompute.PrivatePInvoke -Name NativeMethods -PassThru -MemberDefinition @'
+          [DllImport("vmcompute.dll")]
+          public static extern void HNSCall([MarshalAs(UnmanagedType.LPWStr)] string method, [MarshalAs(UnmanagedType.LPWStr)] string path, [MarshalAs(UnmanagedType.LPWStr)] string request, [MarshalAs(UnmanagedType.LPWStr)] out string response);
+          '@
+          function Invoke-Hns([string]$method, [string]$path, [string]$request = '') {
+            $response = ''
+            $hnsApi::HNSCall($method, $path, $request, [ref]$response)
+            $result = $response | ConvertFrom-Json
+            if (-not $result.Success) { throw "HNS $method $path failed: $($result.Error)" }
+            $result.Output
+          }
+          if (Invoke-Hns 'GET' '/networks' | Where-Object Name -eq 'azure') {
+            Write-Output "HNS network azure already exists"
+          } else {
+            $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object RouteMetric | Select-Object -First 1
+            $nodeIP = Get-NetIPAddress -InterfaceIndex $route.ifIndex -AddressFamily IPv4 | Select-Object -First 1
+            # Subnet of the node IP, e.g. 10.1.0.4/16 -> 10.1.0.0/16.
+            $bytes = ([ipaddress]$nodeIP.IPAddress).GetAddressBytes()
+            for ($i = 0; $i -lt 4; $i++) {
+              $hostBits = [math]::Min(8, [math]::Max(0, 8 * ($i + 1) - $nodeIP.PrefixLength))
+              $bytes[$i] = $bytes[$i] -band ((0xFF -shl $hostBits) -band 0xFF)
+            }
+            $network = @{
+              Name = 'azure'
+              Type = 'L2Bridge'
+              Subnets = @(@{ AddressPrefix = "$([ipaddress]::new($bytes))/$($nodeIP.PrefixLength)"; GatewayAddress = $route.NextHop })
+            }
+            if ($nodeIP.InterfaceAlias -notlike 'vEthernet*') { $network.NetworkAdapterName = $nodeIP.InterfaceAlias }
+            $json = $network | ConvertTo-Json -Depth 3 -Compress
+            Write-Output "creating HNS network: $json"
+            Invoke-Hns 'POST' '/networks' $json | Out-Null
+            # The first HNS network on the NIC moves the node IP to a new vEthernet adapter and drops
+            # connectivity for a few seconds. Wait for it so the next bootstrap steps can download.
+            $deadline = (Get-Date).AddMinutes(2)
+            do {
+              if ((Get-Date) -gt $deadline) { throw "node IP $($nodeIP.IPAddress) did not come back after creating HNS network azure" }
+              Start-Sleep -Seconds 2
+              $ip = Get-NetIPAddress -IPAddress $nodeIP.IPAddress -AddressState Preferred -ErrorAction SilentlyContinue | Where-Object InterfaceAlias -like 'vEthernet*'
+            } until ($ip -and (Get-NetRoute -InterfaceIndex $ip.InterfaceIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue))
+          }
+
+          try {
+            Add-MpPreference -ExclusionProcess "$binDir/azure-vnet.exe", "$binDir/azure-vnet-ipam.exe"
+          } catch {
+            Write-Output "skipping Microsoft Defender exclusions: $_"
+          }
+          Write-Output "Azure CNI $version installed"
+        path: C:/install-azure-cni.ps1
+        permissions: "0744"
+      - content: |
+          $ErrorActionPreference = 'Stop'
+
+          Stop-Service kubelet -Force
+
+          $$CI_VERSION="${CI_VERSION}"
+          if($$CI_VERSION -ne "")
+          {
+            $$binaries=@("kubeadm", "kubectl", "kubelet", "kube-proxy")
+            $$ci_url="https://storage.googleapis.com/k8s-release-dev/ci/$$CI_VERSION/bin/windows/amd64"
+            foreach ( $$binary in $$binaries )
+            {
+              echo "downloading binary: $$ci_url/$$binary.exe"
+              curl.exe --retry 10 --retry-delay 5 "$$ci_url/$$binary.exe" --output "c:/k/$$binary.exe"
+            }
+          }
+
+          # Tag it to the ci version.  The image knows how to use the copy locally with the configmap
+          # that is applied at at this stage (windows-kubeproxy-ci.yaml)
+          # use containerd local service vs transfer service until transfer service stabalizes in containerd 2.0
+          ctr.exe -n k8s.io images pull --local docker.io/sigwindowstools/kube-proxy:v1.23.1-calico-hostprocess
+          ctr.exe -n k8s.io images tag docker.io/sigwindowstools/kube-proxy:v1.23.1-calico-hostprocess "docker.io/sigwindowstools/kube-proxy:${CI_VERSION/+/_}-calico-hostprocess"
+
+          echo "kubeadm version: "
+          kubeadm.exe version -o=short
+          echo "kubectl version: "
+          kubectl.exe version --client=true
+          echo "kubelet version: "
+          kubelet.exe --version
+          echo "kube-proxy version: "
+          kube-proxy.exe --version
+        path: C:/replace-ci-binaries.ps1
+        permissions: "0744"
+      - content: |
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host "Attempting to log in to Azure with managed identity"
+          az login --identity > $null 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Logged in Azure with managed identity"
+            Write-Host "Use OOT credential provider"
+            mkdir C:\var\lib\kubelet\credential-provider
+            az storage blob download --blob-url "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/azure-acr-credential-provider.exe" -f C:\var\lib\kubelet\credential-provider\acr-credential-provider --auth-mode login
+            cp C:\var\lib\kubelet\credential-provider\acr-credential-provider C:\var\lib\kubelet\credential-provider\acr-credential-provider.exe
+            az storage blob download --blob-url "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/credential-provider-config.yaml" -f C:\var\lib\kubelet\credential-provider-config.yaml --auth-mode login
+          } else {
+            Write-Host "Using curl to download the OOT credential provider"
+            mkdir C:\var\lib\kubelet\credential-provider
+            curl.exe --retry 10 --retry-delay 5 -L "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/azure-acr-credential-provider.exe" --output C:\var\lib\kubelet\credential-provider\acr-credential-provider
+            cp C:\var\lib\kubelet\credential-provider\acr-credential-provider C:\var\lib\kubelet\credential-provider\acr-credential-provider.exe
+            curl.exe --retry 10 --retry-delay 5 -L "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/credential-provider-config.yaml" --output C:\var\lib\kubelet\credential-provider-config.yaml
+          }
+        path: C:/oot-cred-provider.ps1
+        permissions: "0744"
+      joinConfiguration:
+        nodeRegistration:
+          criSocket: npipe:////./pipe/containerd-containerd
+          kubeletExtraArgs:
+            cloud-provider: external
+            feature-gates: ${NODE_FEATURE_GATES:-""}
+            image-credential-provider-bin-dir: /var/lib/kubelet/credential-provider
+            image-credential-provider-config: /var/lib/kubelet/credential-provider-config.yaml
+            v: "2"
+            windows-priorityclass: ABOVE_NORMAL_PRIORITY_CLASS
+          name: '{{ ds.meta_data["local_hostname"] }}'
+      postKubeadmCommands:
+      - powershell C:/updateKubeletConfig.ps1
+      - powershell C:/KubeletRestart_nssm_sc.ps1
+      - powershell C:/setup-registry-structure.ps1
+      preKubeadmCommands:
+      - powershell C:/create-temp-folder.ps1
+      - powershell C:/replace-containerd.ps1
+      - powershell C:/collect-hns-crashes.ps1
+      - powershell C:/install-azure-cni.ps1
+      - powershell C:/replace-ci-binaries.ps1
+      - powershell C:/oot-cred-provider.ps1
+      users:
+      - groups: Administrators
+        name: capi
+        sshAuthorizedKeys:
+        - ${AZURE_SSH_PUBLIC_KEY:=""}
+---
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: Cluster
+metadata:
+  labels:
+    containerd-logger: enabled
+    csi-proxy: enabled
+    metrics-server: enabled
+  name: ${CLUSTER_NAME}
+  namespace: default
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks:
+      - 192.168.0.0/16
+  controlPlaneRef:
+    apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+    kind: KubeadmControlPlane
+    name: ${CLUSTER_NAME}-control-plane
+  infrastructureRef:
+    apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+    kind: AzureCluster
+    name: ${CLUSTER_NAME}
+---
+apiVersion: cluster.x-k8s.io/v1beta1
+kind: MachineDeployment
+metadata:
+  name: ${CLUSTER_NAME}-md-win
+  namespace: default
+spec:
+  clusterName: ${CLUSTER_NAME}
+  replicas: ${WINDOWS_WORKER_MACHINE_COUNT:-2}
+  selector: {}
+  template:
+    spec:
+      bootstrap:
+        configRef:
+          apiVersion: bootstrap.cluster.x-k8s.io/v1beta1
+          kind: KubeadmConfigTemplate
+          name: ${CLUSTER_NAME}-md-win
+      clusterName: ${CLUSTER_NAME}
+      infrastructureRef:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+        kind: AzureMachineTemplate
+        name: ${CLUSTER_NAME}-md-win
+      version: ${KUBERNETES_VERSION}
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta1
+kind: KubeadmControlPlane
+metadata:
+  name: ${CLUSTER_NAME}-control-plane
+  namespace: default
+spec:
+  kubeadmConfigSpec:
+    clusterConfiguration:
+      apiServer:
+        extraArgs:
+          feature-gates: ${API_SERVER_FEATURE_GATES:-""}
+        timeoutForControlPlane: 20m
+      controllerManager:
+        extraArgs:
+          allocate-node-cidrs: "false"
+          cloud-provider: external
+          cluster-name: ${CLUSTER_NAME}
+          v: "4"
+      etcd:
+        local:
+          dataDir: /var/lib/etcddisk/etcd
+          extraArgs:
+            quota-backend-bytes: "8589934592"
+      kubernetesVersion: ci/${CI_VERSION}
+      scheduler:
+        extraArgs:
+          feature-gates: ${SCHEDULER_FEATURE_GATES:-""}
+    diskSetup:
+      filesystems:
+      - device: /dev/disk/azure/scsi1/lun0
+        extraOpts:
+        - -E
+        - lazy_itable_init=1,lazy_journal_init=1
+        filesystem: ext4
+        label: etcd_disk
+      - device: ephemeral0.1
+        filesystem: ext4
+        label: ephemeral0
+        replaceFS: ntfs
+      partitions:
+      - device: /dev/disk/azure/scsi1/lun0
+        layout: true
+        overwrite: false
+        tableType: gpt
+    files:
+    - contentFrom:
+        secret:
+          key: control-plane-azure.json
+          name: ${CLUSTER_NAME}-control-plane-azure-json
+      owner: root:root
+      path: /etc/kubernetes/azure.json
+      permissions: "0644"
+    - content: |
+        #!/bin/bash
+        set -o nounset
+        set -o pipefail
+        set -o errexit
+        if grep -q "NodeLogQuery=true" /var/lib/kubelet/kubeadm-flags.env; then
+          [[ $(id -u) != 0 ]] && SUDO="sudo" || SUDO=""
+          echo "* adding enableSystemLogQuery: true to kubelet config"
+          printf "enableSystemLogQuery: true\n" | $${SUDO} tee --append /var/lib/kubelet/config.yaml
+          $${SUDO} systemctl restart kubelet
+        fi
+      owner: root:root
+      path: /tmp/node-log-query-kubelet-config.sh
+      permissions: "0744"
+    - content: |
+        #!/bin/bash
+        set -o nounset
+        set -o pipefail
+        set -o errexit
+        [[ $(id -u) != 0 ]] && SUDO="sudo" || SUDO=""
+        # This test installs release packages or binaries that are a result of the CI and release builds.
+        # It runs '... --version' commands to verify that the binaries are correctly installed
+        # and finally uninstalls the packages.
+        # For the release packages it tests all versions in the support skew.
+        LINE_SEPARATOR="*************************************************"
+        echo "$$LINE_SEPARATOR"
+        CI_VERSION=${CI_VERSION}
+        if [[ "$${CI_VERSION}" != "" ]]; then
+          CI_DIR=/tmp/k8s-ci
+          mkdir -p $$CI_DIR
+          declare -a PACKAGES_TO_TEST=("kubectl" "kubelet" "kubeadm")
+          declare -a CONTAINERS_TO_TEST=("kube-apiserver" "kube-controller-manager" "kube-proxy" "kube-scheduler")
+          CONTAINER_EXT="tar"
+          echo "* testing CI version $$CI_VERSION"
+          # Check for semver
+          if [[ "$${CI_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            VERSION_WITHOUT_PREFIX="${CI_VERSION#v}"
+            DEBIAN_FRONTEND=noninteractive apt-get install -y apt-transport-https curl
+            curl -s https://packages.cloud.google.com/apt/doc/apt-key.gpg | apt-key add -
+            echo 'deb https://apt.kubernetes.io/ kubernetes-xenial main' > /etc/apt/sources.list.d/kubernetes.list
+            apt-get update
+            # replace . with \.
+            VERSION_REGEX="${VERSION_WITHOUT_PREFIX//./\\.}"
+            PACKAGE_VERSION="$(apt-cache madison kubelet|grep $${VERSION_REGEX}- | head -n1 | cut -d '|' -f 2 | tr -d '[:space:]')"
+            for CI_PACKAGE in "$${PACKAGES_TO_TEST[@]}"; do
+              echo "* installing package: $$CI_PACKAGE $${PACKAGE_VERSION}"
+              DEBIAN_FRONTEND=noninteractive apt-get install -y $$CI_PACKAGE=$$PACKAGE_VERSION
+            done
+          else
+            CI_URL="https://storage.googleapis.com/k8s-release-dev/ci/$${CI_VERSION}/bin/linux/amd64"
+            for CI_PACKAGE in "$${PACKAGES_TO_TEST[@]}"; do
+              echo "* downloading binary: $$CI_URL/$$CI_PACKAGE"
+              wget "$$CI_URL/$$CI_PACKAGE" -nv -O "$$CI_DIR/$$CI_PACKAGE"
+              chmod +x "$$CI_DIR/$$CI_PACKAGE"
+              mv "$$CI_DIR/$$CI_PACKAGE" "/usr/bin/$$CI_PACKAGE"
+            done
+            IMAGE_REGISTRY_PREFIX=registry.k8s.io
+            for CI_CONTAINER in "$${CONTAINERS_TO_TEST[@]}"; do
+              echo "* downloading package: $$CI_URL/$$CI_CONTAINER.$$CONTAINER_EXT"
+              wget "$$CI_URL/$$CI_CONTAINER.$$CONTAINER_EXT" -nv -O "$$CI_DIR/$$CI_CONTAINER.$$CONTAINER_EXT"
+              $${SUDO} ctr -n k8s.io images import "$$CI_DIR/$$CI_CONTAINER.$$CONTAINER_EXT" || echo "* ignoring expected 'ctr images import' result"
+              $${SUDO} ctr -n k8s.io images tag $$IMAGE_REGISTRY_PREFIX/$$CI_CONTAINER-amd64:"$${CI_VERSION//+/_}" $$IMAGE_REGISTRY_PREFIX/$$CI_CONTAINER:"$${CI_VERSION//+/_}"
+              $${SUDO} ctr -n k8s.io images tag $$IMAGE_REGISTRY_PREFIX/$$CI_CONTAINER-amd64:"$${CI_VERSION//+/_}" gcr.io/k8s-staging-ci-images/$$CI_CONTAINER:"$${CI_VERSION//+/_}"
+            done
+          fi
+          systemctl restart kubelet
+        fi
+        echo "* checking binary versions"
+        echo "ctr version: " $(ctr version)
+        echo "kubeadm version: " $(kubeadm version -o=short)
+        echo "kubectl version: " $(kubectl version --client=true)
+        echo "kubelet version: " $(kubelet --version)
+        echo "$$LINE_SEPARATOR"
+      owner: root:root
+      path: /tmp/kubeadm-bootstrap.sh
+      permissions: "0744"
+    - content: |
+        #!/bin/bash
+
+        set -o nounset
+        set -o pipefail
+        set -o errexit
+        [[ $(id -u) != 0 ]] && SUDO="sudo" || SUDO=""
+
+        # Run the az login command with managed identity
+        if az login --identity > /dev/null 2>&1; then
+          echo "Logged in Azure with managed identity"
+          echo "Use OOT credential provider"
+          mkdir -p /var/lib/kubelet/credential-provider
+          az storage blob download --blob-url "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/azure-acr-credential-provider" -f /var/lib/kubelet/credential-provider/acr-credential-provider --auth-mode login
+          chmod 755 /var/lib/kubelet/credential-provider/acr-credential-provider
+          az storage blob download --blob-url "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/credential-provider-config.yaml" -f /var/lib/kubelet/credential-provider-config.yaml --auth-mode login
+          chmod 644 /var/lib/kubelet/credential-provider-config.yaml
+        else
+          echo "Using curl to download the OOT credential provider"
+          mkdir -p /var/lib/kubelet/credential-provider
+          curl --retry 10 --retry-delay 5 -w "response status code is %{http_code}" -Lo /var/lib/kubelet/credential-provider/acr-credential-provider "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/azure-acr-credential-provider"
+          chmod 755 /var/lib/kubelet/credential-provider/acr-credential-provider
+          curl --retry 10 --retry-delay 5 -w "response status code is %{http_code}" -Lo /var/lib/kubelet/credential-provider-config.yaml "https://${AZURE_STORAGE_ACCOUNT}.blob.core.windows.net/${AZURE_BLOB_CONTAINER_NAME}/${IMAGE_TAG_ACR_CREDENTIAL_PROVIDER}/credential-provider-config.yaml"
+          chmod 644 /var/lib/kubelet/credential-provider-config.yaml
+        fi
+      owner: root:root
+      path: /tmp/oot-cred-provider.sh
+      permissions: "0744"
+    initConfiguration:
+      nodeRegistration:
+        kubeletExtraArgs:
+          cloud-provider: external
+          feature-gates: ${NODE_FEATURE_GATES:-""}
+          image-credential-provider-bin-dir: /var/lib/kubelet/credential-provider
+          image-credential-provider-config: /var/lib/kubelet/credential-provider-config.yaml
+        name: '{{ ds.meta_data["local_hostname"] }}'
+    joinConfiguration:
+      nodeRegistration:
+        kubeletExtraArgs:
+          cloud-provider: external
+          feature-gates: ${NODE_FEATURE_GATES:-""}
+          image-credential-provider-bin-dir: /var/lib/kubelet/credential-provider
+          image-credential-provider-config: /var/lib/kubelet/credential-provider-config.yaml
+        name: '{{ ds.meta_data["local_hostname"] }}'
+    mounts:
+    - - LABEL=etcd_disk
+      - /var/lib/etcddisk
+    postKubeadmCommands:
+    - bash -c /tmp/node-log-query-kubelet-config.sh
+    preKubeadmCommands:
+    - mkdir -p /var/lib/containerd/tmpmounts
+    - |
+      if ! command -v mdatp >/dev/null 2>&1; then
+        echo "mdatp is not installed; skipping Microsoft Defender exclusion"
+      elif timeout 2m bash -c 'until mdatp health >/dev/null 2>&1; do sleep 2; done'; then
+        mdatp exclusion folder add \
+          --path /var/lib/containerd/tmpmounts \
+          --scope global
+      else
+        echo "mdatp is installed but did not become healthy within 2 minutes; skipping Microsoft Defender exclusion"
+      fi
+    - bash -c /tmp/kubeadm-bootstrap.sh
+    - bash -c /tmp/oot-cred-provider.sh
+    useExperimentalRetryJoin: true
+  machineTemplate:
+    infrastructureRef:
+      apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+      kind: AzureMachineTemplate
+      name: ${CLUSTER_NAME}-control-plane
+  replicas: ${CONTROL_PLANE_MACHINE_COUNT:-1}
+  version: ${KUBERNETES_VERSION}
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: AzureCluster
+metadata:
+  name: ${CLUSTER_NAME}
+  namespace: default
+spec:
+  additionalTags:
+    buildProvenance: ${BUILD_PROVENANCE}
+    creationTimestamp: ${TIMESTAMP}
+    jobName: ${JOB_NAME}
+  identityRef:
+    apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+    kind: AzureClusterIdentity
+    name: cluster-identity
+  location: ${AZURE_LOCATION}
+  networkSpec:
+    subnets:
+    - name: control-plane-subnet
+      role: control-plane
+    - name: node-subnet
+      natGateway:
+        name: node-natgateway
+      role: node
+    vnet:
+      name: ${AZURE_VNET_NAME:=${CLUSTER_NAME}-vnet}
+  resourceGroup: ${AZURE_RESOURCE_GROUP:=${CLUSTER_NAME}}
+  subscriptionID: ${AZURE_SUBSCRIPTION_ID}
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: AzureClusterIdentity
+metadata:
+  labels:
+    clusterctl.cluster.x-k8s.io/move-hierarchy: "true"
+  name: cluster-identity
+  namespace: default
+spec:
+  allowedNamespaces: {}
+  clientID: ${MANAGEMENT_IDENTITY}
+  resourceID: test-this-doesnt-matter
+  tenantID: ${AZURE_TENANT_ID}
+  type: UserAssignedMSI
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: AzureMachineTemplate
+metadata:
+  name: ${CLUSTER_NAME}-control-plane
+  namespace: default
+spec:
+  template:
+    spec:
+      dataDisks:
+      - diskSizeGB: 256
+        lun: 0
+        nameSuffix: etcddisk
+      identity: UserAssigned
+      image:
+        computeGallery:
+          gallery: ClusterAPI-f72ceb4f-5159-4c26-a0fe-2ea738f0d019
+          name: capi-ubun2-2404
+          version: ${IMAGE_VERSION:=latest}
+      networkInterfaces:
+      - privateIPConfigs: 111
+        subnetName: control-plane-subnet
+      osDisk:
+        diskSizeGB: 128
+        osType: Linux
+      sshPublicKey: ${AZURE_SSH_PUBLIC_KEY_B64:=""}
+      userAssignedIdentities:
+      - providerID: ${USER_IDENTITY}
+      vmSize: Standard_D2s_v3
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
+kind: AzureMachineTemplate
+metadata:
+  annotations:
+    runtime: containerd
+  name: ${CLUSTER_NAME}-md-win
+  namespace: default
+spec:
+  template:
+    metadata:
+      annotations:
+        runtime: containerd
+    spec:
+      identity: UserAssigned
+      image:
+        computeGallery:
+          gallery: ${GALLERY_NAME:=community_gallery}
+          name: ${GALLERY_IMAGE_NAME:=capi-win-2022-containerd}
+          resourceGroup: ${AZURE_RESOURCE_GROUP:=cluster-api-gallery}
+          subscriptionID: ${AZURE_SUBSCRIPTION_ID:=46678f10-4bbb-447e-98e8-d2829589f2d8}
+          version: ${IMAGE_VERSION:=latest}
+      networkInterfaces:
+      - privateIPConfigs: 111
+        subnetName: node-subnet
+      osDisk:
+        cachingType: ReadWrite
+        diskSizeGB: 128
+        managedDisk:
+          storageAccountType: Premium_LRS
+        osType: Windows
+      sshPublicKey: ${AZURE_SSH_PUBLIC_KEY_B64:=""}
+      userAssignedIdentities:
+      - providerID: ${USER_IDENTITY}
+      vmSize: ${AZURE_NODE_MACHINE_TYPE:-"Standard_D4s_v3"}

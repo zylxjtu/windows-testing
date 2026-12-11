@@ -1,0 +1,94 @@
+# Windows kube-proxy for NETWORK_PLUGIN=azure-cni, applied by run-capz-e2e.sh with
+# `clusterctl generate yaml`. Unlike the Calico job's launcher image, it runs kube-proxy.exe
+# directly from a KubeProxyConfiguration. The Windows node bootstrap creates the L2Bridge HNS
+# network "azure" (templates/networking/azure-cni), and L2Bridge needs no per-node source VIP.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kube-proxy-windows
+  namespace: kube-system
+data:
+  config.conf: |
+    apiVersion: kubeproxy.config.k8s.io/v1alpha1
+    kind: KubeProxyConfiguration
+    clientConnection:
+      kubeconfig: 'C:\var\lib\kube-proxy\kubeconfig.conf'
+    mode: kernelspace
+    winkernel:
+      networkName: azure
+      # Pairs with enableLoopbackDSR in the Azure CNI conflist.
+      enableDSR: true
+  # kubeadm's kube-proxy kubeconfig can't be reused: its /var/run/secrets paths have no drive
+  # letter, so on Windows client-go resolves them relative to the kubeconfig directory.
+  kubeconfig.conf: |
+    apiVersion: v1
+    kind: Config
+    clusters:
+    - name: default
+      cluster:
+        server: '${API_SERVER_URL}'
+        certificate-authority: 'C:\var\run\secrets\kubernetes.io\serviceaccount\ca.crt'
+    users:
+    - name: kube-proxy
+      user:
+        tokenFile: 'C:\var\run\secrets\kubernetes.io\serviceaccount\token'
+    contexts:
+    - name: default
+      context:
+        cluster: default
+        user: kube-proxy
+    current-context: default
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  labels:
+    k8s-app: kube-proxy
+  name: kube-proxy-windows
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      k8s-app: kube-proxy-windows
+  template:
+    metadata:
+      labels:
+        k8s-app: kube-proxy-windows
+    spec:
+      serviceAccountName: kube-proxy
+      securityContext:
+        windowsOptions:
+          hostProcess: true
+          runAsUserName: "NT AUTHORITY\\system"
+      hostNetwork: true
+      priorityClassName: system-node-critical
+      containers:
+      - name: kube-proxy
+        image: ${WINDOWS_KUBE_PROXY_IMAGE}
+        # Run the CI build that replace-ci-binaries.ps1 downloads to the node instead of the
+        # image's bundled kube-proxy.exe, so the tested kube-proxy matches the cluster version.
+        command:
+        - 'C:\k\kube-proxy.exe'
+        args:
+        - '--config=C:\var\lib\kube-proxy\config.conf'
+        - '--hostname-override=$(NODE_NAME)'
+        - --v=4
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        volumeMounts:
+        - name: kube-proxy
+          mountPath: 'C:\var\lib\kube-proxy'
+          readOnly: true
+      nodeSelector:
+        kubernetes.io/os: windows
+      tolerations:
+      - operator: Exists
+      volumes:
+      - name: kube-proxy
+        configMap:
+          name: kube-proxy-windows
+  updateStrategy:
+    type: RollingUpdate
